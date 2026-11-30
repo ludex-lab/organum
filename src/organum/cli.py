@@ -2042,7 +2042,18 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _crashproof_console() -> None:
+    """CP949 등 비-UTF-8 콘솔·파이프에서 em-dash 등 미지원 문자로 크래시하지 않게 방어한다."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(errors="replace")
+            except (ValueError, OSError):
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _crashproof_console()
     parser = build_parser()
     args = parser.parse_args(argv)
     return args.func(args)

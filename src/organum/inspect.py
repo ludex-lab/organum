@@ -126,6 +126,7 @@ class Vitals:
 
     def __init__(self) -> None:
         self.in_tok = self.out_tok = self.cache_read = self.cache_create = 0
+        self.reasoning_tok: int | None = None
         self.tools: Counter = Counter()
         self.skills: Counter = Counter()
         self.model: str | None = None
@@ -187,6 +188,9 @@ class Vitals:
             self.out_tok += u.get("output_tokens", 0) or 0
             self.cache_read += u.get("cache_read_input_tokens", 0) or 0
             self.cache_create += u.get("cache_creation_input_tokens", 0) or 0
+            od = u.get("output_tokens_details")
+            if isinstance(od, dict) and od.get("reasoning_tokens") is not None:
+                self.reasoning_tok = (self.reasoning_tok or 0) + (od.get("reasoning_tokens") or 0)
             if msg.get("model"):
                 self.model = msg["model"]
             if ev.get("attributionSkill"):

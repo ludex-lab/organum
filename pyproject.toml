@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "organum"
-version = "0.12.0"
+version = "0.13.0"
 description = "Organism Engineering CLI — accumulate identity, differentiated memory, world models and maps for the agent you already use."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -18,6 +18,18 @@ classifiers = [
   "Intended Audience :: Developers",
   "Programming Language :: Python :: 3",
   "Operating System :: OS Independent",
+]
+
+[project.urls]
+Homepage = "https://ludex-lab.github.io/organum/"
+Repository = "https://github.com/ludex-lab/organum"
+
+[project.optional-dependencies]
+wisdom = ["organum-wisdom>=0.4.2"]
+backup = ["organum-backup>=0.4.0; sys_platform == 'darwin'"]
+all = [
+  "organum-wisdom>=0.4.2",
+  "organum-backup>=0.4.0; sys_platform == 'darwin'",
 ]
 
 [project.scripts]

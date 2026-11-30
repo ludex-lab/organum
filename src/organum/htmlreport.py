@@ -14,7 +14,7 @@ import time
 from organum.inspector import _dur_s, _fmt_dur, _fmt_tok
 
 VENDOR_HUES = {"claude": "#B4543B", "codex": "#2B6E6A", "grok": "#3A3A3A",
-               "agy": "#3B5BA5", "opencode": "#557A3F"}
+               "agy": "#3B5BA5", "gemini": "#2F7D6C", "opencode": "#557A3F", "cursor": "#6B5CA5"}
 
 _CSS = """
 :root{--paper:#ECEFEA;--panel:#F4F6F1;--ink:#161A17;--ink2:#3C433B;--slate:#6B726A;
@@ -84,25 +84,28 @@ def _fmt_pct(v) -> str:
 
 def _session_table(cells: list) -> str:
     any_role = any(c.get("role") for c in cells)
+    any_reas = any(c.get("reasoning_tok") for c in cells)
     rows = []
     for c in cells:
         start = (c.get("first_ts") or "")[5:16].replace("T", " ") or "—"
         role_td = f"<td class='dim'>{_e(c.get('role') or '—')}</td>" if any_role else ""
+        reas_td = f"<td class='n'>{_e(_fmt_tok(c.get('reasoning_tok')))}</td>" if any_reas else ""
         rows.append(
             f"<tr><td style='color:{_hue(c['vendor'])}'>{_e(c['vendor'])}</td>"
             f"<td>{_e(c.get('model'))}</td>{role_td}<td class='dim'>{_e(c.get('origin'))}</td>"
             f"<td>{_e(start)}</td><td class='n'>{_e(_fmt_dur(c.get('duration_s')))}</td>"
             f"<td class='n'>{_e(_fmt_tok(c.get('in_tok')))}</td>"
-            f"<td class='n'>{_e(_fmt_tok(c.get('out_tok')))}</td>"
+            f"<td class='n'>{_e(_fmt_tok(c.get('out_tok')))}</td>{reas_td}"
             f"<td class='n'>{_e(_fmt_tok(c.get('cache')))}</td>"
             f"<td class='n'>{_e(_fmt_pct(c.get('cache_pct')))}</td>"
             f"<td class='n'>{_e(c.get('tool_calls', sum((c.get('tools') or {}).values())))}</td>"
             f"<td class='n'>{_e(len(c.get('files') or []))}</td></tr>")
     role_th = "<th>role</th>" if any_role else ""
+    reas_th = "<th class='n'>reas</th>" if any_reas else ""
     return ("<div class='overflow'><table><tr><th>vendor</th><th>model</th>" + role_th +
             "<th>origin</th>"
             "<th>start</th><th class='n'>duration</th><th class='n'>in</th>"
-            "<th class='n'>out</th><th class='n'>cache</th><th class='n'>c%</th>"
+            "<th class='n'>out</th>" + reas_th + "<th class='n'>cache</th><th class='n'>c%</th>"
             "<th class='n'>tools</th>"
             "<th class='n'>files</th></tr>" + "".join(rows) + "</table></div>")
 

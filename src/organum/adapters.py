@@ -30,7 +30,7 @@ def _cell(vendor: str, sid: str, **kw) -> dict:
     c = {
         "id": (sid or "?")[:8], "vendor": vendor, "session_id": sid,
         "model": None, "origin": "terminal", "parent": None, "in_tok": None, "out_tok": None,
-        "cache": None,
+        "cache": None, "cache_write": None, "reasoning_tok": None,
         "tools": {}, "files": [], "branch": None, "skills": {}, "last_ts": None, "path": None,
         "first_ts": None,  # 세션 시작 ts — duration(사후 계측의 1급 축)의 원료. None=원천 부재
         "fallback": False,
@@ -118,6 +118,7 @@ class ClaudeAdapter(Adapter):
                      origin=("subagent" if sub or v.entrypoint == "sdk-cli" else "terminal"),
                      parent=(path.parent.parent.name[:8] if sub else None),
                      in_tok=v.in_tok, out_tok=v.out_tok, cache=v.cache_read,
+                     cache_write=v.cache_create, reasoning_tok=v.reasoning_tok,
                      tools=dict(v.tools), files=sorted(v.files), branch=v.branch,
                      skills=dict(v.skills), first_ts=v.first_ts, last_ts=v.last_ts,
                      fallback=v.fallback)
@@ -164,7 +165,8 @@ class CodexAdapter(Adapter):
                         m = json.loads(fh.readline() or "{}").get("payload", {})
                 except (OSError, json.JSONDecodeError):
                     continue
-                if (m.get("cwd") or "") == want:
+                roots = m.get("runtime_workspace_roots") or []
+                if (m.get("cwd") or "") == want or (isinstance(roots, list) and want in roots):
                     refs.append(fp)
         return refs
 
@@ -182,7 +184,7 @@ class CodexAdapter(Adapter):
         except OSError:
             return None
         meta = {}; model = None; first_ts = None; last_ts = None
-        in_t = out_t = cache = None  # token_count 이벤트를 보기 전엔 미측정
+        in_t = out_t = cache = cache_w = reas = None  # token_count 이벤트를 보기 전엔 미측정
         tools: Counter = Counter(); files = set()
         for line in lines:
             line = line.strip()
@@ -200,13 +202,28 @@ class CodexAdapter(Adapter):
                 meta = p
             elif t == "turn_context" and p.get("model"):
                 model = p["model"]
+            elif t == "token_usage_record":
+                ttu = p.get("total_token_usage") or p
+                if isinstance(ttu, dict):
+                    if ttu.get("input_tokens") is not None:
+                        in_t = ttu["input_tokens"]
+                    if ttu.get("output_tokens") is not None:
+                        out_t = ttu["output_tokens"]
+                    if ttu.get("cached_input_tokens") is not None:
+                        cache = ttu["cached_input_tokens"]
+                    if ttu.get("cache_write_input_tokens") is not None:
+                        cache_w = ttu["cache_write_input_tokens"]
+                    if ttu.get("reasoning_output_tokens") is not None:
+                        reas = ttu["reasoning_output_tokens"]
             elif t == "event_msg":
                 pt = p.get("type")
                 if pt == "token_count":
                     ttu = (p.get("info") or {}).get("total_token_usage") or {}
-                    in_t = ttu.get("input_tokens") or in_t
-                    out_t = ttu.get("output_tokens") or out_t
-                    cache = ttu.get("cached_input_tokens") or cache
+                    in_t = ttu.get("input_tokens") if ttu.get("input_tokens") is not None else in_t
+                    out_t = ttu.get("output_tokens") if ttu.get("output_tokens") is not None else out_t
+                    cache = ttu.get("cached_input_tokens") if ttu.get("cached_input_tokens") is not None else cache
+                    cache_w = ttu.get("cache_write_input_tokens") if ttu.get("cache_write_input_tokens") is not None else cache_w
+                    reas = ttu.get("reasoning_output_tokens") if ttu.get("reasoning_output_tokens") is not None else reas
                 elif pt == "patch_apply_end":
                     for fpath in (p.get("changes") or {}):
                         files.add(fpath)
@@ -219,28 +236,34 @@ class CodexAdapter(Adapter):
         sid = meta.get("session_id") or meta.get("id") or path.stem
         return _cell("codex", sid, path=str(path), model=model,
                      origin=("subagent" if headless else "terminal"),
-                     in_tok=in_t, out_tok=out_t, cache=cache, tools=dict(tools),
+                     in_tok=in_t, out_tok=out_t, cache=cache, cache_write=cache_w,
+                     reasoning_tok=reas, tools=dict(tools),
                      files=sorted(files), branch=branch, first_ts=first_ts, last_ts=last_ts)
 
 
 class AgyAdapter(Adapter):
-    """Google Antigravity `agy` CLI — `~/.gemini/antigravity-cli/brain/<uuid>/…/transcript_full.jsonl`.
+    """Google Antigravity `agy` CLI & Desktop IDE — `~/.gemini/antigravity-cli/brain/<uuid>/…`
+    AND `~/.gemini/antigravity/brain/<uuid>/…`.
 
-    Tier-1: JSON 트랜스크립트 tail(presence·tools·files·created_at liveness). **Tier-2**: model·토큰은
-    사이드카 SQLite(`conversations/<uuid>.db`, brain uuid와 1:1 — 실측 501/501 매칭)의 gen_metadata
-    protobuf blob에서 — 요청별 레코드의 `1.4.2`=입력 · `1.4.3`=출력(=1.4.9+1.4.10, 실측 전행 성립) ·
-    `1.21`=모델 표시명(폴백 `1.19`=id). cache 분해는 온디스크에 없음 → None(미측정 '—').
-    cwd가 경로에 없어(opaque UUID) → tool arg의 절대경로가 cwd 아래인지로 join(best-effort).
-    (실물 agy 1.0.16 스키마로 검증.)
+    v1.5.19+: `transcript*.jsonl` directly carries per-step plain-JSON `input_tokens`,
+    `output_tokens`, `cache_read_tokens`, and `model`. Falls back to Tier-2 sidecar SQLite
+    (`conversations/<uuid>.db` protobuf `gen_metadata`) for older v1.0.x sessions.
     """
     name = "agy"
-    _PATH_KEYS = ("AbsolutePath", "TargetFile", "FilePath", "Path", "DirectoryPath", "Cwd")
+    _PATH_KEYS = ("AbsolutePath", "TargetFile", "FilePath", "Path", "DirectoryPath", "Cwd", "path", "file_path")
 
     def __init__(self, root: Path | None = None):
+        self._explicit_root = root is not None
         self.root = root or (HOME / ".gemini" / "antigravity-cli")
 
+    def _roots(self) -> list[Path]:
+        if self._explicit_root:
+            return [self.root]
+        cands = [HOME / ".gemini" / "antigravity-cli", HOME / ".gemini" / "antigravity"]
+        return [r for r in cands if (r / "brain").is_dir()]
+
     def available(self) -> bool:
-        return (self.root / "brain").is_dir()
+        return any((r / "brain").is_dir() for r in self._roots())
 
     def _transcript(self, d: Path):
         logs = d / ".system_generated" / "logs"
@@ -250,10 +273,11 @@ class AgyAdapter(Adapter):
                 return p
         return None
 
-    def _gen_stats(self, sid: str) -> tuple[str | None, int | None, int | None]:
-        """Tier-2 — 사이드카 gen_metadata에서 (model, in_tok, out_tok). 어떤 실패도 조용히
+    def _gen_stats(self, sid: str, base_root: Path | None = None) -> tuple[str | None, int | None, int | None]:
+        """Tier-2 fallback — 사이드카 gen_metadata에서 (model, in_tok, out_tok). 어떤 실패도 조용히
         (None, None, None)=Tier-1 폴백: 토큰은 미측정('—')으로 남지 0으로 뭉개지지 않는다."""
-        db = self.root / "conversations" / f"{sid}.db"
+        root = base_root or self.root
+        db = root / "conversations" / f"{sid}.db"
         if not db.is_file():
             return None, None, None
         try:
@@ -303,29 +327,36 @@ class AgyAdapter(Adapter):
     def discover(self, cwd, window_min: float = 30.0) -> list:
         want = str(Path(cwd))
         cutoff = time.time() - window_min * 60
-        brain = self.root / "brain"
-        if not brain.is_dir():
-            return []
         refs = []
-        for d in brain.iterdir():
-            if not d.is_dir():
+        seen_sids: set[str] = set()
+        for root in self._roots():
+            brain = root / "brain"
+            if not brain.is_dir():
                 continue
-            tp = self._transcript(d)
-            if not tp:
-                continue
-            try:
-                if tp.stat().st_mtime < cutoff:
+            for d in brain.iterdir():
+                if not d.is_dir() or d.name in seen_sids:
                     continue
-            except OSError:
-                continue
-            if self._belongs(tp, want):
-                refs.append(tp)
+                tp = self._transcript(d)
+                if not tp:
+                    continue
+                try:
+                    if tp.stat().st_mtime < cutoff:
+                        continue
+                except OSError:
+                    continue
+                if self._belongs(tp, want):
+                    seen_sids.add(d.name)
+                    refs.append(tp)
         return refs
 
     def read(self, ref, deep: bool = False) -> dict | None:
         tp = Path(ref)
         first_ts = None; last_ts = None
         tools: Counter = Counter(); files = set()
+        j_model = None
+        j_in: int | None = None
+        j_out: int | None = None
+        j_cache: int | None = None
         try:
             with open(tp, encoding="utf-8", errors="replace") as fh:
                 for line in fh:
@@ -339,6 +370,14 @@ class AgyAdapter(Adapter):
                     if ev.get("created_at"):
                         first_ts = first_ts or ev["created_at"]
                         last_ts = ev["created_at"]
+                    if ev.get("model"):
+                        j_model = str(ev["model"])
+                    if isinstance(ev.get("input_tokens"), int):
+                        j_in = (j_in or 0) + ev["input_tokens"]
+                    if isinstance(ev.get("output_tokens"), int):
+                        j_out = (j_out or 0) + ev["output_tokens"]
+                    if isinstance(ev.get("cache_read_tokens"), int):
+                        j_cache = (j_cache or 0) + ev["cache_read_tokens"]
                     for tc in ev.get("tool_calls") or []:
                         tools[tc.get("name", "?")] += 1
                         args = tc.get("args") or {}
@@ -350,22 +389,28 @@ class AgyAdapter(Adapter):
             return None
         try:
             sid = tp.parents[2].name  # brain/<uuid>/.system_generated/logs/… → parents[2]=uuid
+            base_root = tp.parents[4]  # <root>/brain/<uuid>/.system_generated/logs/<file>
         except IndexError:
             sid = tp.stem
-        # Tier-2: 사이드카 protobuf에서 model·in/out (실패 시 None=미측정 '—'). origin=terminal 기본
-        model, in_t, out_t = self._gen_stats(sid)
+            base_root = self.root
+        # Prefer plain JSON v1.5+ telemetry; fall back to sidecar .db protobuf only for missing fields
+        model, in_t, out_t = j_model, j_in, j_out
+        if model is None or in_t is None or out_t is None:
+            db_m, db_in, db_out = self._gen_stats(sid, base_root=base_root)
+            model = model or db_m
+            in_t = in_t if in_t is not None else db_in
+            out_t = out_t if out_t is not None else db_out
         return _cell("agy", sid, path=str(tp), model=model, origin="terminal",
-                     in_tok=in_t, out_tok=out_t,
+                     in_tok=in_t, out_tok=out_t, cache=j_cache,
                      tools=dict(tools), files=sorted(files), first_ts=first_ts, last_ts=last_ts)
 
 
 class GrokAdapter(Adapter):
     """xAI Grok CLI — `~/.grok/sessions/<url-encoded-cwd>/<session-id>/`.
 
-    4벤더 중 제일 깨끗: 메타가 구조화 JSON에 다 있다 — summary.json(모델·cwd·branch·timestamps·
-    agent_name·parent) + signals.json(토큰·tool 카운터). Tier-2(토큰)까지 두 JSON으로, 스캔/protobuf
-    불필요. files는 updates.jsonl(ACP 이벤트)의 update.locations[].path. cwd 그룹 dir = urllib quote
-    (슬래시가 %2F). (실물 Grok 0.2.99 스키마로 검증.)
+    Grok 1.0.x+: `usage.json` provides exact cumulative `inputTokens`, `outputTokens`,
+    `cachedReadTokens`, `cacheCreationTokens`, `reasoningTokens`, and `primaryModelId`.
+    Older Grok 0.2.x sessions fall back cleanly to `signals.json["contextTokensUsed"]`.
     """
     name = "grok"
 
@@ -400,14 +445,30 @@ class GrokAdapter(Adapter):
         except (OSError, json.JSONDecodeError):
             return None
         sid = (summary.get("info") or {}).get("id") or sess.name
-        # signals.json의 contextTokensUsed = Grok의 유일한 온디스크 토큰 지표(≈입력).
-        # out/cache 분해는 Grok CLI가 디스크에 안 남김(원천 부재) → None(미측정, '—')으로 정직하게.
-        tokens = None
+        in_tok = out_tok = cache = cache_write = reasoning_tok = None
+        usage_model = None
+        # Grok 1.0+: usage.json carries full cumulative token breakdown
         try:
-            sig = json.loads((sess / "signals.json").read_text(encoding="utf-8"))
-            tokens = sig.get("contextTokensUsed")
+            usage = json.loads((sess / "usage.json").read_text(encoding="utf-8"))
+            us = usage.get("session") if isinstance(usage, dict) else None
+            if isinstance(us, dict):
+                in_tok = us.get("inputTokens")
+                out_tok = us.get("outputTokens")
+                cache = us.get("cachedReadTokens")
+                cache_write = us.get("cacheCreationTokens")
+                reasoning_tok = us.get("reasoningTokens")
+                usage_model = us.get("primaryModelId")
         except (OSError, json.JSONDecodeError):
             pass
+
+        sig = {}
+        try:
+            sig = json.loads((sess / "signals.json").read_text(encoding="utf-8"))
+            if in_tok is None:
+                in_tok = sig.get("contextTokensUsed")
+        except (OSError, json.JSONDecodeError):
+            pass
+
         # updates.jsonl: ACP 이벤트에서 tool 카운트(초기 tool_call만) + 파일(locations/target_file)
         tools: Counter = Counter(); files = set()
         try:
@@ -432,11 +493,17 @@ class GrokAdapter(Adapter):
                             files.add(tf)
         except OSError:
             pass
-        # origin: parent_session_id면 fork/subagent(비-primary) → subagent, 아니면 terminal
+        if not tools and isinstance(sig.get("toolsUsed"), dict):
+            for k, v in sig["toolsUsed"].items():
+                if isinstance(v, int) and v > 0:
+                    tools[str(k)] += v
+
         origin = "subagent" if summary.get("parent_session_id") else "terminal"
-        return _cell("grok", sid, path=str(sess), model=summary.get("current_model_id"),
+        model = summary.get("current_model_id") or usage_model or sig.get("primaryModelId")
+        return _cell("grok", sid, path=str(sess), model=model,
                      origin=origin, parent=(summary.get("parent_session_id") or "")[:8] or None,
-                     in_tok=tokens, tools=dict(tools), files=sorted(files),
+                     in_tok=in_tok, out_tok=out_tok, cache=cache, cache_write=cache_write,
+                     reasoning_tok=reasoning_tok, tools=dict(tools), files=sorted(files),
                      branch=summary.get("head_branch"), first_ts=summary.get("created_at"),
                      last_ts=summary.get("last_active_at") or summary.get("updated_at"))
 
@@ -578,7 +645,8 @@ class OpenCodeAdapter(Adapter):
                      origin=("subagent" if d.get("parent_id") else "terminal"),
                      parent=(d.get("parent_id") or "")[:8] or None,
                      in_tok=d.get("tokens_input"), out_tok=d.get("tokens_output"),
-                     cache=d.get("tokens_cache_read"), tools=dict(tools),
+                     cache=d.get("tokens_cache_read"), cache_write=d.get("tokens_cache_write"),
+                     reasoning_tok=d.get("tokens_reasoning"), tools=dict(tools),
                      files=sorted(files), first_ts=_ms_to_iso(d.get("time_created")),
                      last_ts=_ms_to_iso(d.get("time_updated")))
 
@@ -651,8 +719,8 @@ class CursorAdapter(Adapter):
             db.close()
         except sqlite3.Error:
             pass
-        # tools: transcript JSONL(projects/*/agent-transcripts/<sid>/)의 tool_use 블록
-        tools: Counter = Counter()
+        # tools & touched files: transcript JSONL(projects/*/agent-transcripts/<sid>/)의 tool_use 블록
+        tools: Counter = Counter(); files = set()
         for tr in (self.root / "projects").glob(f"*/agent-transcripts/{sid}/{sid}.jsonl"):
             try:
                 with open(tr, encoding="utf-8", errors="replace") as fh:
@@ -664,17 +732,113 @@ class CursorAdapter(Adapter):
                         for c in ((r.get("message") or {}).get("content") or []):
                             if isinstance(c, dict) and c.get("type") == "tool_use":
                                 tools[c.get("name") or "?"] += 1
+                                inp = c.get("input") or {}
+                                if isinstance(inp, dict):
+                                    for k in ("path", "file_path", "target_file", "relative_workspace_path"):
+                                        v = inp.get(k)
+                                        if isinstance(v, str) and v.strip():
+                                            files.add(v.strip())
             except OSError:
                 continue
             break
         return _cell("cursor", sid, path=str(sess), model=model,
-                     tools=dict(tools),
+                     tools=dict(tools), files=sorted(files),
                      first_ts=_ms_to_iso(meta.get("createdAtMs")),
                      last_ts=_ms_to_iso(meta.get("updatedAtMs")))
 
 
-ADAPTERS: list = [ClaudeAdapter(), CodexAdapter(), AgyAdapter(), GrokAdapter(),
-                  OpenCodeAdapter(), CursorAdapter()]
+class GeminiAdapter(Adapter):
+    """Google Gemini CLI (0.39.x+) — `~/.gemini/tmp/<project>/chats/session-*.json`.
+
+    Each project folder stores `.project_root` (exact cwd path) and per-session JSON logs
+    with `startTime`, `lastUpdated`, `messages[].model`, `messages[].toolCalls`, and
+    `messages[].tokens` (`input`, `output`, `cached`, `thoughts`).
+    """
+    name = "gemini"
+
+    def __init__(self, root: Path | None = None):
+        self.root = root or (HOME / ".gemini" / "tmp")
+
+    def available(self) -> bool:
+        return self.root.is_dir()
+
+    def discover(self, cwd, window_min: float = 30.0) -> list:
+        want = str(Path(cwd))
+        cutoff = time.time() - window_min * 60
+        refs = []
+        if not self.root.is_dir():
+            return []
+        for proj in self.root.iterdir():
+            if not proj.is_dir():
+                continue
+            pr = proj / ".project_root"
+            if not pr.is_file():
+                continue
+            try:
+                proj_cwd = pr.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                continue
+            if proj_cwd != want:
+                continue
+            chats = proj / "chats"
+            if not chats.is_dir():
+                continue
+            for fp in chats.glob("session-*.json"):
+                try:
+                    if fp.stat().st_mtime >= cutoff:
+                        refs.append(fp)
+                except OSError:
+                    continue
+        return refs
+
+    def read(self, ref, deep: bool = False) -> dict | None:
+        fp = Path(ref)
+        try:
+            doc = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        if not isinstance(doc, dict):
+            return None
+        sid = str(doc.get("sessionId") or fp.stem)
+        model = None
+        in_t: int | None = None
+        out_t: int | None = None
+        cache: int | None = None
+        reas: int | None = None
+        tools: Counter = Counter(); files = set()
+        for m in doc.get("messages") or []:
+            if not isinstance(m, dict):
+                continue
+            if m.get("model"):
+                model = str(m["model"])
+            tok = m.get("tokens")
+            if isinstance(tok, dict):
+                if isinstance(tok.get("input"), int):
+                    in_t = (in_t or 0) + tok["input"]
+                if isinstance(tok.get("output"), int):
+                    out_t = (out_t or 0) + tok["output"]
+                if isinstance(tok.get("cached"), int):
+                    cache = (cache or 0) + tok["cached"]
+                if isinstance(tok.get("thoughts"), int):
+                    reas = (reas or 0) + tok["thoughts"]
+            for tc in m.get("toolCalls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                tools[str(tc.get("name") or "?")] += 1
+                args = tc.get("args") or {}
+                if isinstance(args, dict):
+                    for k in ("path", "file_path", "absolute_path", "target_file"):
+                        v = args.get(k)
+                        if isinstance(v, str) and v.strip():
+                            files.add(v.strip())
+        return _cell("gemini", sid, path=str(fp), model=model, origin="terminal",
+                     in_tok=in_t, out_tok=out_t, cache=cache, reasoning_tok=reas,
+                     tools=dict(tools), files=sorted(files),
+                     first_ts=doc.get("startTime"), last_ts=doc.get("lastUpdated"))
+
+
+ADAPTERS: list = [ClaudeAdapter(), CodexAdapter(), AgyAdapter(), GeminiAdapter(),
+                  GrokAdapter(), OpenCodeAdapter(), CursorAdapter()]
 
 
 def snapshot(cwd, window_min: float = 30.0, adapters: list | None = None,
@@ -697,3 +861,47 @@ def snapshot(cwd, window_min: float = 30.0, adapters: list | None = None,
         except Exception:
             continue
     return cells
+
+
+def snapshot_touched(target_dir, window_min: float = 30.0, adapters: list | None = None,
+                     deep: bool = False) -> list:
+    """Include sessions from any workspace that touched files inside `target_dir` (read-only).
+
+    Complements exact-cwd `snapshot()`: catches Antigravity/IDE sessions whose primary workspace
+    is a parent or sibling directory while editing files inside `target_dir`.
+    """
+    raw_want = str(Path(target_dir))
+    res_want = str(Path(target_dir).resolve())
+    wants = {raw_want, res_want}
+    prefixes = {w.rstrip("/") + "/" for w in wants}
+    base = snapshot(res_want, window_min=window_min, adapters=adapters, deep=deep)
+    seen = {(c["vendor"], c.get("session_id") or c.get("id")) for c in base}
+    cutoff = time.time() - window_min * 60
+
+    for ad in (ADAPTERS if adapters is None else adapters):
+        if isinstance(ad, AgyAdapter):
+            for root in ad._roots():
+                brain = root / "brain"
+                if not brain.is_dir():
+                    continue
+                for d in brain.iterdir():
+                    if not d.is_dir() or ("agy", d.name) in seen:
+                        continue
+                    tp = ad._transcript(d)
+                    if not tp:
+                        continue
+                    try:
+                        if tp.stat().st_mtime < cutoff:
+                            continue
+                    except OSError:
+                        continue
+                    try:
+                        c = ad.read(tp, deep=deep)
+                    except Exception:
+                        continue
+                    if not c:
+                        continue
+                    if any(f in wants or any(f.startswith(pf) for pf in prefixes) for f in (c.get("files") or [])):
+                        seen.add(("agy", c.get("session_id") or c.get("id")))
+                        base.append(c)
+    return base

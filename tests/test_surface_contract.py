@@ -205,3 +205,30 @@ def test_inspector_json_contract_on_empty_dir(tmp_path):
     assert rc == 0
     d = json.loads(out)
     assert isinstance(d, list) and d == []
+
+
+def test_cli_help_survives_cp949_and_ascii_pipe_encoding():
+    """Ray 132 (2026-11-25): 한국어 Windows CP949(PYTHONUTF8=0) 파이프 출력에서 --help가 크래시하지 않아야 한다."""
+    import os
+    import subprocess
+    import sys
+
+    targets = [
+        ("organum.cli", ["--help"]),
+        ("organum.cli", ["rule-audit", "check", "--help"]),
+        ("organum.inspector", ["--help"]),
+        ("organum.hub_cli", ["--help"]),
+        ("organum.bbs_cli", ["--help"]),
+    ]
+    runner = "import importlib, sys; raise SystemExit(importlib.import_module(sys.argv[1]).main(sys.argv[2:]))"
+    for enc in ("cp949", "ascii"):
+        env = {**os.environ, "PYTHONUTF8": "0", "PYTHONIOENCODING": enc}
+        for mod, args in targets:
+            res = subprocess.run(
+                [sys.executable, "-B", "-c", runner, mod, *args],
+                env=env,
+                capture_output=True,
+                check=False,
+            )
+            assert res.returncode == 0, f"{mod} {args} failed under {enc}: {res.stderr.decode('utf-8', 'replace')}"
+            assert b"usage:" in res.stdout.lower(), f"{mod} {args} emitted unexpected stdout under {enc}: {res.stdout[:80]!r}"

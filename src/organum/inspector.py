@@ -1,7 +1,7 @@
 """organum-inspector — 사후 계측 CLI (organum 제품군의 read-only 슬라이스).
 
-이미 끝난 작업도 소급해서 잰다: 임의 프로젝트 폴더를 가리키면 6벤더(Claude Code·
-Codex·agy/Gemini·Grok·OpenCode·Cursor) 세션 기록을 발견·전량 파싱해 소요시간·토큰·툴·
+이미 끝난 작업도 소급해서 잰다: 임의 프로젝트 폴더를 가리키면 7벤더(Claude Code·
+Codex·Antigravity(agy)·Gemini CLI·Grok·OpenCode·Cursor) 세션 기록을 발견·전량 파싱해 소요시간·토큰·툴·
 파일을 표로 낸다. "같은 과제를 두 에이전트에게 시켰는데 누가 얼마나 쓰고 얼마나
 걸렸나"가 대표 질문. `organum init` 불요 — 대상 폴더에 아무것도 쓰지 않는다.
 
@@ -43,6 +43,7 @@ MSG = {
         "cost.legend": "  cost ≈ user-supplied prices (--prices · ORGANUM_PRICES · ~/.organum/prices.json),"
                        " cache-write excluded.",
         "help.prices": "user price table JSON path (default: ORGANUM_PRICES env, then ~/.organum/prices.json)",
+        "help.touched": "also include sessions from other workspaces that touched files inside this folder",
         "col.role": "role",
         "rep.hdr": "\n  ─ reported — supervisor-harness runs (separate evidence, never merged) ─",
         "rep.legend": "  reported c% = cached/input (broker-metered). These runs are invisible to"
@@ -76,6 +77,7 @@ MSG = {
         "cost.legend": "  비용 ≈ 사용자 단가표(--prices · ORGANUM_PRICES · ~/.organum/prices.json),"
                        " 캐시 쓰기 제외.",
         "help.prices": "사용자 단가표 JSON 경로 (기본: ORGANUM_PRICES env → ~/.organum/prices.json)",
+        "help.touched": "다른 cwd에서 시작했더라도 이 폴더 안의 파일을 건드린 세션까지 포함",
         "col.role": "역할",
         "rep.hdr": "\n  ─ reported — supervisor 하네스 run (별도 증거, 합산 안 함) ─",
         "rep.legend": "  reported c% = cached/input (broker 계측). 이 run들은 위 passive 계측에"
@@ -143,10 +145,13 @@ def _fmt_pct(v) -> str:
     return "—" if v is None else f"{v:.0f}%"
 
 
-def collect(path: Path, window_days: float) -> list:
+def collect(path: Path, window_days: float, *, touched: bool = False) -> list:
     """cwd=path의 전 벤더 세션을 deep 파싱으로 수집, duration_s·cache_pct 부착. read-only."""
     from organum import adapters
-    cells = adapters.snapshot(str(path), window_min=window_days * 24 * 60, deep=True)
+    if touched:
+        cells = adapters.snapshot_touched(str(path), window_min=window_days * 24 * 60, deep=True)
+    else:
+        cells = adapters.snapshot(str(path), window_min=window_days * 24 * 60, deep=True)
     for c in cells:
         c["duration_s"] = _dur_s(c.get("first_ts"), c.get("last_ts"))
         c["tool_calls"] = sum((c.get("tools") or {}).values())
@@ -229,24 +234,28 @@ def render(cells: list, path: Path, window_days: float, integ: list | None = Non
         if not pr:
             return None
         return ((c.get("in_tok") or 0) * pr["in"] + (c.get("out_tok") or 0) * pr["out"]
-                + (c.get("cache") or 0) * pr["cache_read"]) / 1_000_000
+                + (c.get("cache") or 0) * pr["cache_read"]
+                + (c.get("cache_write") or 0) * pr.get("cache_write", 0.0)) / 1_000_000
 
     lines = [_t("hdr", name=path.name, days=window_days, n=len(cells))]
     any_role = any(c.get("role") for c in cells)
+    any_reas = any(c.get("reasoning_tok") for c in cells)
     any_cost = any(_sess_cost(c) is not None for c in cells)
     if not cells:
         lines.append(_t("empty"))
     else:
         role_h = f" {_t('col.role'):<8}" if any_role else ""
+        reas_h = f" {'reas':>7}" if any_reas else ""
         hdr = (f"  {'vendor':<9} {'model':<24}{role_h} {_t('col.start'):<12} {_t('col.dur'):>7}"
-               f" {'in':>8} {'out':>7} {'cache':>7} {'c%':>4} {'tools':>5} {'files':>5}")
+               f" {'in':>8} {'out':>7}{reas_h} {'cache':>7} {'c%':>4} {'tools':>5} {'files':>5}")
         lines += [hdr, "  " + "─" * (len(hdr) - 2)]
         for c in cells:
             start = (c.get("first_ts") or "")[5:16].replace("T", " ") or "—"
             model = (c.get("model") or "—")[:24]
             role_c = f" {(c.get('role') or '—')[:8]:<8}" if any_role else ""
+            reas_c = f" {_fmt_tok(c.get('reasoning_tok')):>7}" if any_reas else ""
             lines.append(f"  {c['vendor']:<9} {model:<24}{role_c} {start:<12} {_fmt_dur(c['duration_s']):>7}"
-                         f" {_fmt_tok(c.get('in_tok')):>8} {_fmt_tok(c.get('out_tok')):>7}"
+                         f" {_fmt_tok(c.get('in_tok')):>8} {_fmt_tok(c.get('out_tok')):>7}{reas_c}"
                          f" {_fmt_tok(c.get('cache')):>7} {_fmt_pct(c.get('cache_pct')):>4}"
                          f" {c['tool_calls']:>5} {len(c.get('files') or []):>5}")
         vendors = sorted({c["vendor"] for c in cells})  # 벤더 합계 (2벤더 이상 — 비교가 존재 이유)
@@ -298,18 +307,25 @@ def render(cells: list, path: Path, window_days: float, integ: list | None = Non
 
 
 def main(argv: list | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(errors="replace")
+            except (ValueError, OSError):
+                pass
     ap = argparse.ArgumentParser(prog="organum-inspector", description=_t("desc"))
     ap.add_argument("path", nargs="?", default=".", help=_t("help.path"))
     ap.add_argument("--window", type=float, default=45, help=_t("help.window"))
     ap.add_argument("--json", action="store_true", help=_t("help.json"))
     ap.add_argument("--html", metavar="FILE", help=_t("help.html"))
     ap.add_argument("--prices", metavar="FILE", default=None, help=_t("help.prices"))
+    ap.add_argument("--touched", action="store_true", help=_t("help.touched"))
     args = ap.parse_args(argv)
     path = Path(args.path).expanduser().resolve()
     if not path.is_dir():
         print(_t("err.nodir", path=path), file=sys.stderr)
         return 1
-    cells = collect(path, args.window)
+    cells = collect(path, args.window, touched=bool(args.touched))
     attribute(path, cells)              # .organum 있으면 declared cell·role 주석 (additive)
     reported = reported_runs(path)      # ingest된 supervisor 하네스 관측 (별도 증거)
     from organum.inspect import effective_prices
@@ -324,17 +340,23 @@ def main(argv: list | None = None) -> int:
                        encoding="utf-8")
         print(_t("html.saved", path=out, n=len(cells)))
         return 0
-    if args.json:  # shipped 계약 유지 — sessions 리스트 그대로(추가 필드는 additive).
-        print(json.dumps(cells, ensure_ascii=False, indent=1))  # reported는 observatory stats --source reported --json
-    else:
-        print(render(cells, path, args.window, integ, integ_incomplete,
-                     reported=reported, prices=prices))
-        try:  # substrate-health 한 줄 (text 뷰만 · 실패는 침묵 — 계측을 막지 않는다)
-            from organum import health as _health
-            hrep = _health.measure()
-            if hrep["findings"]:
-                print(_t("health.line", n=len(hrep["findings"])))
-        except Exception:
+    try:
+        if args.json:  # shipped 계약 유지 — sessions 리스트 그대로(추가 필드는 additive).
+            print(json.dumps(cells, ensure_ascii=False, indent=1))
+        else:
+            print(render(cells, path, args.window, integ, integ_incomplete,
+                         reported=reported, prices=prices))
+            try:  # substrate-health 한 줄 (text 뷰만 · 실패는 침묵 — 계측을 막지 않는다)
+                from organum import health as _health
+                hrep = _health.measure()
+                if hrep["findings"]:
+                    print(_t("health.line", n=len(hrep["findings"])))
+            except Exception:
+                pass
+    except BrokenPipeError:
+        try:
+            sys.stdout.close()
+        except OSError:
             pass
     return 0
 

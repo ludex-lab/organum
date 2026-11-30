@@ -32,10 +32,50 @@ def test_manifest_expands_braces_normalizes_nfd_and_explains_gitignore():
         folder_prefix="bundle",
     )
     assert rep["passed"] is False
+    assert rep["named_count"] == 4
+    assert not any(f["code"] == "unparsed_name" for f in rep["findings"])
     assert rep["missing_count"] == 1
     fail = next(f for f in rep["findings"] if f["level"] == "FAIL")
     assert fail["name"] == "trace.jsonl"
     assert fail["ignored_by"] == "*.jsonl"
+
+
+def test_manifest_utf8_hangul_filename_missing_fails_and_present_passes(tmp_path: Path, capsys):
+    """Ray 132 (2026-11-25): 표에 명시한 UTF-8 한글 파일명이 빠지면 unparsed_name/PASS가 아니라 FAIL(종료 1)이어야 한다."""
+    cover = (
+        "# Experiment fixture\n\n"
+        "## Files\n\n"
+        "| Group | Files |\n"
+        "|---|---|\n"
+        "| Data | `실험기록.jsonl` `result.json` `보고서.ko.md` `시행_{가,나}.json` |\n"
+    )
+    (tmp_path / "README.md").write_text(cover, encoding="utf-8")
+    (tmp_path / "result.json").write_text("{}\n", encoding="utf-8")
+    (tmp_path / "보고서.ko.md").write_text("# ok\n", encoding="utf-8")
+    (tmp_path / "시행_가.json").write_text("{}\n", encoding="utf-8")
+    (tmp_path / "시행_나.json").write_text("{}\n", encoding="utf-8")
+
+    # Missing 한글 file -> FAIL (exit 1, missing_named_file, named_count == 5, no unparsed_name)
+    rc_missing = cli.main(["manifest", "check", str(tmp_path), "--json"])
+    assert rc_missing == 1
+    out_missing = json.loads(capsys.readouterr().out)
+    assert out_missing["verdict"] == "FAIL"
+    assert out_missing["named_count"] == 5
+    assert not any(f["code"] == "unparsed_name" for f in out_missing["findings"])
+    assert out_missing["missing_count"] == 1
+    assert any(
+        f["code"] == "missing_named_file" and f["name"] == "실험기록.jsonl"
+        for f in out_missing["findings"]
+    )
+
+    # Create the 한글 file -> PASS (exit 0)
+    (tmp_path / "실험기록.jsonl").write_text('{"ok":true}\n', encoding="utf-8")
+    rc_ok = cli.main(["manifest", "check", str(tmp_path), "--json"])
+    assert rc_ok == 0
+    out_ok = json.loads(capsys.readouterr().out)
+    assert out_ok["verdict"] == "PASS"
+    assert out_ok["named_count"] == 5
+    assert out_ok["missing_count"] == 0
 
 
 def test_manifest_check_dir_and_cli_pass_and_fail(tmp_path: Path, capsys):

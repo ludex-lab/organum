@@ -223,8 +223,9 @@ class Inv6_표시는_실동작과_일치(unittest.TestCase):
     # 이 테스트가 그 교차를 **매 실행 밟히는 경로로** 바꾼다 — 7번째 벤더를 붙이면
     # 문서 세 곳이 시끄럽게 실패한다.
     # (등록부 이름 → 공개 표시 토큰 매핑 자체가 계약이다: agy는 문서에 'Gemini'로 선다.)
-    VENDOR_DISPLAY = {"claude": "Claude", "codex": "Codex", "agy": "Gemini",
-                      "grok": "Grok", "opencode": "OpenCode", "cursor": "Cursor"}
+    VENDOR_DISPLAY = {"claude": "Claude", "codex": "Codex", "agy": "Antigravity",
+                      "gemini": "Gemini", "grok": "Grok", "opencode": "OpenCode",
+                      "cursor": "Cursor"}
 
     def test_vendor_list_single_source(self):
         import re

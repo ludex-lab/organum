@@ -573,6 +573,7 @@ class TestCursorAdapter(unittest.TestCase):
             self.assertEqual(c["session_id"], sid)
             self.assertEqual(c["model"], "GLM 5.2")            # 소수점 버전 보존
             self.assertEqual(c["tools"], {"Shell": 1, "Read": 1})
+            self.assertEqual(c["files"], ["a.txt"])
             self.assertIsNotNone(c["first_ts"])
             self.assertIsNotNone(c["last_ts"])
             # 토큰은 디스크 원천 부재 — 0이 아니라 None(미측정 '—')이어야 한다
@@ -598,3 +599,150 @@ class TestCursorAdapter(unittest.TestCase):
             ad = adapters.CursorAdapter(root=root)
             self.assertEqual(ad.discover(cwd, window_min=30), [])   # 창 밖
             self.assertEqual(len(ad.discover(cwd, window_min=600)), 1)
+
+
+class TestLatestTribeSpecs202611(unittest.TestCase):
+    """Regression suite for late-2026 6-tribe + Gemini CLI session formats."""
+
+    def test_grok_1_0_usage_json_full_tokens_and_reasoning(self):
+        from urllib.parse import quote
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cwd = "/tmp/my-proj"
+            sess = root / quote(cwd, safe="") / "01a220e6-test"
+            sess.mkdir(parents=True)
+            (sess / "summary.json").write_text(json.dumps({
+                "info": {"id": "01a220e6-test", "cwd": cwd},
+                "current_model_id": "grok-4.7-build-fast",
+                "created_at": "2026-11-28T10:00:00Z",
+                "last_active_at": "2026-11-28T10:12:00Z",
+                "head_branch": "main",
+            }), encoding="utf-8")
+            (sess / "usage.json").write_text(json.dumps({
+                "sessionId": "01a220e6-test",
+                "session": {
+                    "inputTokens": 1540488,
+                    "outputTokens": 57245,
+                    "cachedReadTokens": 1378432,
+                    "cacheCreationTokens": 1200,
+                    "reasoningTokens": 44268,
+                    "primaryModelId": "grok-4.7-build-fast",
+                },
+            }), encoding="utf-8")
+            (sess / "signals.json").write_text(json.dumps({
+                "contextTokensUsed": 50000,
+                "toolsUsed": {"read_file": 7, "bash": 3},
+            }), encoding="utf-8")
+            ad = adapters.GrokAdapter(root=root)
+            refs = ad.discover(cwd, window_min=60)
+            self.assertEqual(len(refs), 1)
+            c = ad.read(refs[0])
+            self.assertEqual(c["model"], "grok-4.7-build-fast")
+            self.assertEqual(c["in_tok"], 1540488)
+            self.assertEqual(c["out_tok"], 57245)
+            self.assertEqual(c["cache"], 1378432)
+            self.assertEqual(c["cache_write"], 1200)
+            self.assertEqual(c["reasoning_tok"], 44268)
+            self.assertEqual(c["tools"], {"read_file": 7, "bash": 3})
+
+    def test_agy_1_5_plain_json_cache_and_model(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sid = "8f38d076-test"
+            logs = root / "brain" / sid / ".system_generated" / "logs"
+            logs.mkdir(parents=True)
+            tp = logs / "transcript_full.jsonl"
+            events = [
+                {"type": "user", "created_at": "2026-11-28T14:00:00Z", "content": "hi"},
+                {
+                    "type": "assistant", "created_at": "2026-11-28T14:02:00Z",
+                    "model": "Claude Opus 5.5", "input_tokens": 50000, "output_tokens": 2500,
+                    "cache_read_tokens": 42000,
+                    "tool_calls": [{"name": "read_file", "args": {"Path": "/tmp/ws/a.py"}}],
+                },
+                {
+                    "type": "assistant", "created_at": "2026-11-28T14:05:00Z",
+                    "model": "Claude Opus 5.5", "input_tokens": 60000, "output_tokens": 1500,
+                    "cache_read_tokens": 55000,
+                    "tool_calls": [{"name": "edit_file", "args": {"Path": "/tmp/other/b.py"}}],
+                },
+            ]
+            tp.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+            ad = adapters.AgyAdapter(root=root)
+            refs = ad.discover("/tmp/ws", window_min=60)
+            self.assertEqual(len(refs), 1)
+            c = ad.read(refs[0])
+            self.assertEqual(c["model"], "Claude Opus 5.5")
+            self.assertEqual((c["in_tok"], c["out_tok"], c["cache"]), (110000, 4000, 97000))
+            self.assertEqual(c["files"], ["/tmp/other/b.py", "/tmp/ws/a.py"])
+
+            # snapshot_touched finds this session even when querying /tmp/other
+            touched = adapters.snapshot_touched("/tmp/other", window_min=60, adapters=[ad])
+            self.assertEqual(len(touched), 1)
+            self.assertEqual(touched[0]["session_id"], sid)
+
+    def test_gemini_cli_adapter_discover_and_read(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cwd = "/tmp/gem-proj"
+            proj = root / "gem-proj"
+            chats = proj / "chats"
+            chats.mkdir(parents=True)
+            (proj / ".project_root").write_text(cwd + "\n", encoding="utf-8")
+            sess = chats / "session-2026-11-28T10-00-abcd1234.json"
+            sess.write_text(json.dumps({
+                "sessionId": "abcd1234-5678",
+                "startTime": "2026-11-28T10:00:00Z",
+                "lastUpdated": "2026-11-28T10:15:00Z",
+                "messages": [
+                    {"type": "user", "content": "check"},
+                    {
+                        "type": "gemini",
+                        "model": "gemini-3.1-pro-preview",
+                        "tokens": {"input": 12370, "output": 898, "cached": 9465, "thoughts": 551, "total": 13819},
+                        "toolCalls": [{"name": "read_file", "args": {"file_path": "/tmp/gem-proj/main.py"}}],
+                    },
+                ],
+            }), encoding="utf-8")
+            ad = adapters.GeminiAdapter(root=root)
+            refs = ad.discover(cwd, window_min=60)
+            self.assertEqual(len(refs), 1)
+            c = ad.read(refs[0])
+            self.assertEqual(c["vendor"], "gemini")
+            self.assertEqual(c["model"], "gemini-3.1-pro-preview")
+            self.assertEqual((c["in_tok"], c["out_tok"], c["cache"], c["reasoning_tok"]), (12370, 898, 9465, 551))
+            self.assertEqual(c["tools"], {"read_file": 1})
+            self.assertEqual(c["files"], ["/tmp/gem-proj/main.py"])
+
+    def test_codex_0_172_workspace_roots_cache_write_and_reasoning(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            today = time.strftime("%Y/%m/%d")
+            dd = root / today
+            dd.mkdir(parents=True)
+            fp = dd / "rollout-2026-11-28-test.jsonl"
+            lines = [
+                {
+                    "timestamp": "2026-11-28T10:00:00Z", "type": "session_meta",
+                    "payload": {"id": "cx-172", "cwd": "/tmp/primary", "runtime_workspace_roots": ["/tmp/primary", "/tmp/secondary"]},
+                },
+                {"timestamp": "2026-11-28T10:01:00Z", "type": "turn_context", "payload": {"model": "gpt-5.8-codex"}},
+                {
+                    "timestamp": "2026-11-28T10:05:00Z", "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {"total_token_usage": {
+                            "input_tokens": 200000, "output_tokens": 8000,
+                            "cached_input_tokens": 180000, "cache_write_input_tokens": 5000,
+                            "reasoning_output_tokens": 3200,
+                        }},
+                    },
+                },
+            ]
+            fp.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+            ad = adapters.CodexAdapter(root=root)
+            self.assertEqual(len(ad.discover("/tmp/secondary", window_min=60)), 1)
+            c = ad.read(fp)
+            self.assertEqual(c["model"], "gpt-5.8-codex")
+            self.assertEqual((c["in_tok"], c["out_tok"], c["cache"], c["cache_write"], c["reasoning_tok"]),
+                             (200000, 8000, 180000, 5000, 3200))

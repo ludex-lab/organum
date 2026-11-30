@@ -31,7 +31,7 @@ _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 _FENCE_RE = re.compile(r"^\s*(?:```|~~~)")
 _BACKTICK_RE = re.compile(r"`([^`]+)`")
 _BRACE_RE = re.compile(r"^(?P<pre>[^{}]*)\{(?P<opts>[^{}]+)\}(?P<post>[^{}]*)$")
-_FILENAME_LIKE_RE = re.compile(r"^(?:\.?[A-Za-z0-9@+~_ -]+)\.[A-Za-z0-9_+-]+$")
+_FILENAME_LIKE_RE = re.compile(r"^(?:\.?[\w@+~ -]+(?:\.[\w@+~ -]+)*)\.[A-Za-z0-9_+-]+$")
 
 
 class ManifestError(ValueError):

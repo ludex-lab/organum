@@ -54,6 +54,7 @@ jobs:
           organum rule-audit demo --json
           organum semver-gate check 1.2.3 ">= 1.0.0" --json
           organum zero-ref check --lo 0.50 --hi 0.80 --candidate 0.65 --margin 0.25 --json
+          python -B -c "import os, subprocess, sys; env = {**os.environ, 'PYTHONUTF8': '0', 'PYTHONIOENCODING': 'cp949'}; runner = 'import importlib, sys; raise SystemExit(importlib.import_module(sys.argv[1]).main(sys.argv[2:]))'; [assert_out := subprocess.run([sys.executable, '-B', '-c', runner, mod, *args], env=env, capture_output=True, check=True) for mod, args in [('organum.cli', ['--help']), ('organum.cli', ['rule-audit', 'check', '--help']), ('organum.inspector', ['--help']), ('organum.hub_cli', ['--help']), ('organum.bbs_cli', ['--help'])]]; print('OK cp949 piped --help across all CLIs')"
 
   cleanroom-and-gates:
     name: cleanroom-wheel & vacuity-gate

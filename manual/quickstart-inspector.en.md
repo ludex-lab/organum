@@ -36,9 +36,10 @@ organum-inspector .
 its records anyway; inspector only reads them. No `init` required, and it works
 on sessions you finished last week — that's what "post-hoc" means.
 
-Not just Claude Code either — Codex, Gemini (Antigravity), Grok, OpenCode,
-and Cursor CLI (since 0.4.3)
-sessions normalize into the same table.
+Not just Claude Code either — Codex, Antigravity (CLI & IDE), Gemini CLI,
+Grok (including 1.0 `usage.json`), OpenCode, and Cursor CLI (7 adapters total)
+normalize into the same table. Pass `--touched` to also include sessions started
+in another workspace that edited files inside this folder.
 
 A `—` where a number should be isn't zero — it means the vendor doesn't record
 that value on disk. Token semantics differ per vendor, so the safe cross-vendor
